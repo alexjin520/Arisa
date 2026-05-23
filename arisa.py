@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
-"""
-Arisa — 语音唤醒助手
-
-用法:
-  1. 复制 .env.example 为 .env，填入 GROQ_API_KEY
-  2. pip install -r requirements.txt
-  3. python arisa.py
-
-说出唤醒词「arisa」，然后提问，程序会调用 Groq (免费) 回答。
-"""
-
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
 import sys
@@ -64,6 +54,13 @@ class Speaker:
 
 
 class ArisaAssistant:
+    ARISA_ALIASES = {
+        "arisa", "aris", "aresa", "ariza", "eraser", "arise",
+        "arrival", "a risa", "a-risa", "阿里萨", "阿利萨",
+        "are", "era", "aura", "iris", "arisa's",
+    }
+    FOLLOWUP_TIMEOUT = 10
+
     def __init__(
         self,
         wake_word: str = "arisa",
@@ -76,10 +73,15 @@ class ArisaAssistant:
         self.client = create_client()
         self.recognizer = sr.Recognizer()
         self.recognizer.dynamic_energy_threshold = True
-        self.recognizer.pause_threshold = 0.8
+        self.recognizer.pause_threshold = 1.5
         self.speaker = Speaker()
 
-    def _listen(self, timeout: float | None = None, phrase_limit: float = 12) -> str | None:
+    def _listen(
+        self,
+        timeout: float | None = None,
+        phrase_limit: float = 12,
+        lang_override: str | None = None,
+    ) -> str | None:
         with sr.Microphone() as source:
             self.recognizer.adjust_for_ambient_noise(source, duration=0.4)
             try:
@@ -91,60 +93,56 @@ class ArisaAssistant:
             except sr.WaitTimeoutError:
                 return None
 
+        wav_file = io.BytesIO(audio.get_wav_data())
+        wav_file.name = "audio.wav"
+
         try:
-            text = self.recognizer.recognize_google(audio, language=self.language)
-            return text.strip()
-        except sr.UnknownValueError:
-            return None
-        except sr.RequestError as exc:
-            print(f"语音识别服务出错: {exc}")
+            transcription = self.client.audio.transcriptions.create(
+                model="whisper-large-v3-turbo",
+                file=wav_file,
+                language="zh",
+            )
+            text = transcription.text.strip()
+            if text:
+                print(f"[识别]: {text}")
+            return text or None
+        except Exception as exc:
+            print(f"Whisper 识别出错: {exc}")
             return None
 
     def _contains_wake_word(self, text: str) -> bool:
-        normalized = text.lower()
-        # 允许「arisa」「阿里萨」等近似发音被识别出来
+        normalized = text.lower().strip()
         if self.wake_word in normalized:
             return True
-        if self.wake_word == "arisa" and re.search(r"a\s*ri\s*sa|阿里萨|阿利萨", normalized):
-            return True
+        if self.wake_word == "arisa":
+            for alias in self.ARISA_ALIASES:
+                if alias in normalized:
+                    return True
         return False
-
-    def _extract_question(self, text: str) -> str | None:
-        lower = text.lower()
-        idx = lower.find(self.wake_word)
-        if idx == -1:
-            match = re.search(r"a\s*ri\s*sa|阿里萨|阿利萨", text, re.IGNORECASE)
-            if not match:
-                return None
-            idx = match.start()
-            end = match.end()
-            question = (text[:idx] + text[end:]).strip(" ,，。！？")
-        else:
-            question = (text[:idx] + text[idx + len(self.wake_word) :]).strip(" ,，。！？")
-
-        return question or None
 
     def _wait_for_wake_word(self) -> None:
         print(f"正在监听唤醒词「{self.wake_word}」… (Ctrl+C 退出)")
+        print("使用方式: 先说「arisa」，听到提示音后说问题，回答后可直接追问")
         while True:
-            text = self._listen(timeout=None, phrase_limit=6)
+            text = self._listen(timeout=None, phrase_limit=4)
             if not text:
                 continue
             print(f"听到: {text}")
             if self._contains_wake_word(text):
-                question = self._extract_question(text)
-                if question:
-                    self._handle_question(question)
-                else:
-                    self._prompt_and_answer()
+                self._conversation_loop()
+            else:
+                print("[未检测到唤醒词，继续等待…]")
 
-    def _prompt_and_answer(self) -> None:
-        self.speaker.say("我在听，请说你的问题。")
-        question = self._listen(timeout=8, phrase_limit=15)
-        if not question:
-            self.speaker.say("没有听清，请再说一次。")
-            return
-        self._handle_question(question)
+    def _conversation_loop(self) -> None:
+        self.speaker.say("我在听。")
+        while True:
+            question = self._listen(timeout=self.FOLLOWUP_TIMEOUT, phrase_limit=25)
+            if not question:
+                print(f"[{self.FOLLOWUP_TIMEOUT} 秒无提问，回到唤醒词模式]")
+                self.speaker.say("好的，需要我时再叫我。")
+                return
+            self._handle_question(question)
+            self.speaker.say("还有什么问题吗？")
 
     def _handle_question(self, question: str) -> None:
         print(f"问题: {question}")
@@ -152,12 +150,15 @@ class ArisaAssistant:
         try:
             answer = ask_chatgpt(self.client, question, self.model)
         except Exception as exc:
-            print(f"调用 ChatGPT 失败: {exc}")
+            print(f"调用失败: {exc}")
             self.speaker.say("抱歉，我暂时无法回答这个问题。")
             return
 
         print(f"\n回答:\n{answer}\n")
         self.speaker.say(answer)
+        silence = min(max(len(answer) / 100, 2.0), 8.0)
+        print(f"[等待 {silence:.1f} 秒后继续监听…]")
+        time.sleep(silence)
 
     def run(self) -> None:
         self.speaker.say(f"Arisa 已启动。说出 {self.wake_word} 来唤醒我。")
@@ -168,7 +169,6 @@ class ArisaAssistant:
 
 
 def run_text_mode(wake_word: str, model: str) -> None:
-    """无麦克风时用文本模拟：输入 arisa Hercules是什么意思"""
     client = create_client()
     print(f"文本模式已启动。输入「{wake_word} 你的问题」来提问，输入 q 退出。")
     while True:
@@ -198,12 +198,12 @@ def run_text_mode(wake_word: str, model: str) -> None:
             answer = ask_chatgpt(client, question, model)
             print(f"\n回答:\n{answer}\n")
         except Exception as exc:
-            print(f"调用 ChatGPT 失败: {exc}")
+            print(f"调用失败: {exc}")
 
 
 def main() -> None:
     load_dotenv()
-    parser = argparse.ArgumentParser(description="Arisa 语音唤醒 ChatGPT 助手")
+    parser = argparse.ArgumentParser(description="Arisa 语音唤醒助手")
     parser.add_argument("--wake-word", default="arisa", help="唤醒词，默认 arisa")
     parser.add_argument(
         "--model",
