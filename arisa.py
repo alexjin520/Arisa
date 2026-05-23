@@ -6,12 +6,17 @@ import io
 import os
 import re
 import sys
+import threading
 import time
 
+import tkinter as tk
+
+import pystray
 import pyttsx3
 import speech_recognition as sr
 from dotenv import load_dotenv
 from openai import OpenAI
+from PIL import Image, ImageDraw
 
 
 def create_client() -> OpenAI:
@@ -155,6 +160,7 @@ class ArisaAssistant:
             return
 
         print(f"\n回答:\n{answer}\n")
+        show_answer_popup(question, answer)
         self.speaker.say(answer)
         silence = min(max(len(answer) / 100, 2.0), 8.0)
         print(f"[等待 {silence:.1f} 秒后继续监听…]")
@@ -165,7 +171,7 @@ class ArisaAssistant:
         try:
             self._wait_for_wake_word()
         except KeyboardInterrupt:
-            print("\n已退出。")
+            pass
 
 
 def run_text_mode(wake_word: str, model: str) -> None:
@@ -201,6 +207,72 @@ def run_text_mode(wake_word: str, model: str) -> None:
             print(f"调用失败: {exc}")
 
 
+def show_answer_popup(question: str, answer: str) -> None:
+    def _show() -> None:
+        win = tk.Tk()
+        win.title("Arisa")
+        win.attributes("-topmost", True)
+        win.resizable(True, True)
+        win.configure(bg="#1e1e2e")
+
+        screen_w = win.winfo_screenwidth()
+        screen_h = win.winfo_screenheight()
+        w, h = 480, 320
+        win.geometry(f"{w}x{h}+{screen_w - w - 20}+{screen_h - h - 60}")
+
+        tk.Label(win, text=f"问：{question}", bg="#1e1e2e", fg="#cba6f7",
+                 font=("Microsoft YaHei", 10, "bold"), wraplength=440,
+                 justify="left", anchor="w").pack(fill="x", padx=16, pady=(12, 4))
+
+        frame = tk.Frame(win, bg="#1e1e2e")
+        frame.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+
+        scrollbar = tk.Scrollbar(frame)
+        scrollbar.pack(side="right", fill="y")
+
+        text = tk.Text(frame, bg="#313244", fg="#cdd6f4", font=("Microsoft YaHei", 10),
+                       wrap="word", relief="flat", yscrollcommand=scrollbar.set,
+                       padx=8, pady=8)
+        text.insert("1.0", answer)
+        text.config(state="disabled")
+        text.pack(fill="both", expand=True)
+        scrollbar.config(command=text.yview)
+
+        tk.Button(win, text="关闭", command=win.destroy, bg="#7c3aed", fg="white",
+                  font=("Microsoft YaHei", 10), relief="flat", padx=16, pady=4
+                  ).pack(pady=(0, 12))
+
+        win.mainloop()
+
+    threading.Thread(target=_show, daemon=True).start()
+
+
+def make_tray_icon() -> Image.Image:
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([4, 4, size - 4, size - 4], fill="#7C3AED")
+    draw.text((18, 18), "A", fill="white")
+    return img
+
+
+def run_tray(assistant: ArisaAssistant) -> None:
+    def on_quit(icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        icon.stop()
+        os._exit(0)
+
+    icon = pystray.Icon(
+        "Arisa",
+        make_tray_icon(),
+        "Arisa 正在监听",
+        menu=pystray.Menu(
+            pystray.MenuItem("Arisa 正在运行", None, enabled=False),
+            pystray.MenuItem("退出", on_quit),
+        ),
+    )
+    icon.run()
+
+
 def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Arisa 语音唤醒助手")
@@ -231,7 +303,11 @@ def main() -> None:
         model=args.model,
         language=args.language,
     )
-    assistant.run()
+
+    t = threading.Thread(target=assistant.run, daemon=True)
+    t.start()
+
+    run_tray(assistant)
 
 
 if __name__ == "__main__":

@@ -3,3 +3,5 @@ python-dotenv>=1.0.0
 SpeechRecognition>=3.10.0
 PyAudio>=0.2.14
 pyttsx3>=2.90
+pystray>=0.19.0
+Pillow>=10.0.0
